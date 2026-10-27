@@ -1,0 +1,18 @@
+[package]
+name = "reachy-mini-signalling"
+version = "0.1.0"
+edition = "2024"
+description = "Reachy Mini WebRTC signalling server: LAN peers and HF central"
+license = "Apache-2.0"
+
+[dependencies]
+# The stock server and handler; ring, not aws-lc: no C toolchain cross-build.
+gst-plugin-webrtc-signalling = { version = "0.15.4", default-features = false, features = ["rustls-ring"] }
+gst-plugin-webrtc-signalling-protocol = "0.15"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time", "sync"] }
+futures = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "stream", "json"] }
+serde_json = "1"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
