@@ -41,7 +41,8 @@ const SETTLE: f64 = 10.0;
 /// The daemon's API on the robot, for the links.
 const DEFAULT_DAEMON: &str = "http://127.0.0.1:8000";
 const DAEMON_ASK: Duration = Duration::from_secs(2);
-/// How often, while remote sessions run, to look for ones a local app evicted.
+/// How often to reread the token (a sign-in, a sign-out) and, while remote
+/// sessions run, to look for ones a local app evicted.
 // shortcut: polled, so a session outlives its eviction by up to 1 s (Python
 // awaited the teardown before spawning the app); push it if that shows.
 const EVICT_CHECK: Duration = Duration::from_secs(1);
@@ -126,7 +127,12 @@ pub async fn run(url: String, inject: Inject, mut outbox: Outbox) {
             tokio::select! {
                 _ = &mut pause => break,
                 Some((peer, msg)) = outbox.next() => b.on_local(&peer, msg).await,
-                _ = watch.tick() => b.end_evicted().await,
+                _ = watch.tick() => {
+                    if token() != b.token {
+                        break;
+                    }
+                    b.end_evicted().await
+                }
             }
         }
     }
@@ -146,8 +152,8 @@ fn next(delay: &mut Duration) -> Duration {
     now + now * jitter / 1000
 }
 
-/// HF_TOKEN, else the Python daemon's credential store, else
-/// huggingface_hub's token file.
+/// HF_TOKEN, else hf_auth.get_hf_token's: the daemon's credential store
+/// only (no store is signed out), an expired token is none.
 // shortcut: no refresh; the daemon's sidecar refreshes a device-code login.
 fn token() -> Option<String> {
     if let Ok(t) = std::env::var("HF_TOKEN")
@@ -159,18 +165,15 @@ fn token() -> Option<String> {
     let hf_home = std::env::var("HF_HOME").unwrap_or_else(|_| format!("{home}/.cache/huggingface"));
     let file = std::env::var("HF_TOKEN_PATH").unwrap_or_else(|_| format!("{hf_home}/token"));
     let store = std::path::Path::new(&file).with_file_name("reachy_mini_daemon_credentials.json");
-    if let Ok(bytes) = std::fs::read(store)
-        && let Ok(s) = serde_json::from_slice::<Value>(&bytes)
-        && s["version"] == 1
-        && s["signed_out"] != true
-        && let Some(t) = s["access_token"].as_str()
-    {
-        return Some(t.to_owned());
+    let s: Value = serde_json::from_slice(&std::fs::read(store).ok()?).ok()?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    let expired = s["expires_at"].as_i64().is_some_and(|t| t <= now);
+    if s["version"] != 1 || s["signed_out"] == true || expired {
+        return None;
     }
-    std::fs::read_to_string(file)
-        .ok()
-        .map(|t| t.trim().to_owned())
-        .filter(|t| !t.is_empty())
+    s["access_token"].as_str().map(str::to_owned)
 }
 
 /// What central lists: utils/robot_name.py's name, else "reachymini".
@@ -240,7 +243,14 @@ impl Bridge {
                 }
                 Some((peer, msg)) = outbox.next() => self.on_local(&peer, msg).await,
                 _ = beat.tick() => if self.welcomed { self.register().await },
-                _ = watch.tick() => self.end_evicted().await,
+                _ = watch.tick() => {
+                    // Signed in as someone else, or out: central sees the change now.
+                    if crate::central::token().as_deref() != Some(token) {
+                        tracing::info!("central: the HF token changed, reconnecting");
+                        return Ok(true);
+                    }
+                    self.end_evicted().await
+                }
             }
         }
     }
@@ -728,6 +738,29 @@ mod tests {
         b.on_central(json!({"type": "endSession", "sessionId": "B", "reason": "client_stop"}))
             .await;
         assert!(b.sessions.is_empty());
+    }
+
+    /// The credential store only: no store, signed out or expired is no token.
+    #[test]
+    fn the_token_is_the_stores() {
+        let dir = std::env::temp_dir().join(format!("rms-token-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Only this test reads these; HF_TOKEN would bypass the store.
+        unsafe {
+            std::env::remove_var("HF_TOKEN");
+            std::env::set_var("HF_TOKEN_PATH", dir.join("token"));
+        }
+        std::fs::write(dir.join("token"), "hub-file-token").unwrap();
+        assert_eq!(token(), None, "huggingface_hub's file isn't read");
+        let store = dir.join("reachy_mini_daemon_credentials.json");
+        let write = |v: Value| std::fs::write(&store, v.to_string()).unwrap();
+        write(json!({"version": 1, "signed_out": false, "access_token": "t1"}));
+        assert_eq!(token().as_deref(), Some("t1"));
+        write(json!({"version": 1, "signed_out": true, "access_token": "t1"}));
+        assert_eq!(token(), None);
+        write(json!({"version": 1, "signed_out": false, "access_token": "t1", "expires_at": 1}));
+        assert_eq!(token(), None);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// A session a local app evicted ends, with the reason the JS SDK shows.
