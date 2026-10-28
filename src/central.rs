@@ -41,6 +41,10 @@ const SETTLE: f64 = 10.0;
 /// The daemon's API on the robot, for the links.
 const DEFAULT_DAEMON: &str = "http://127.0.0.1:8000";
 const DAEMON_ASK: Duration = Duration::from_secs(2);
+/// How often, while remote sessions run, to look for ones a local app evicted.
+// shortcut: polled, so a session outlives its eviction by up to 1 s (Python
+// awaited the teardown before spawning the app); push it if that shows.
+const EVICT_CHECK: Duration = Duration::from_secs(1);
 
 type Inject = UnboundedSender<(String, Option<p::IncomingMessage>)>;
 type Outbox = UnboundedReceiver<(String, p::OutgoingMessage)>;
@@ -94,6 +98,7 @@ pub async fn run(url: String, inject: Inject, mut outbox: Outbox) {
     b.send_local(LISTENER, p::IncomingMessage::List);
 
     let mut delay = RECONNECT;
+    let mut watch = tokio::time::interval(EVICT_CHECK);
     loop {
         b.welcomed = false;
         b.token = token();
@@ -102,7 +107,7 @@ pub async fn run(url: String, inject: Inject, mut outbox: Outbox) {
                 tracing::info!("central: no HF token, log in to reach this robot remotely");
                 TOKEN_CHECK
             }
-            Some(token) => match b.connect(&token, &mut outbox).await {
+            Some(token) => match b.connect(&token, &mut outbox, &mut watch).await {
                 Ok(true) => {
                     delay = RECONNECT;
                     RECONNECT
@@ -121,6 +126,7 @@ pub async fn run(url: String, inject: Inject, mut outbox: Outbox) {
             tokio::select! {
                 _ = &mut pause => break,
                 Some((peer, msg)) = outbox.next() => b.on_local(&peer, msg).await,
+                _ = watch.tick() => b.end_evicted().await,
             }
         }
     }
@@ -187,7 +193,12 @@ impl Bridge {
     }
 
     /// One connection, until it drops. Ok(true): it got as far as welcome.
-    async fn connect(&mut self, token: &str, outbox: &mut Outbox) -> anyhow::Result<bool> {
+    async fn connect(
+        &mut self,
+        token: &str,
+        outbox: &mut Outbox,
+        watch: &mut tokio::time::Interval,
+    ) -> anyhow::Result<bool> {
         let response = self
             .http
             .get(format!("{}/events", self.url))
@@ -229,6 +240,7 @@ impl Bridge {
                 }
                 Some((peer, msg)) = outbox.next() => self.on_local(&peer, msg).await,
                 _ = beat.tick() => if self.welcomed { self.register().await },
+                _ = watch.tick() => self.end_evicted().await,
             }
         }
     }
@@ -320,6 +332,32 @@ impl Bridge {
             );
         }
         self.drop_local(&peer);
+    }
+
+    /// Ends the sessions a local app took the robot from (the daemon's
+    /// app lock), with the relay's reason.
+    async fn end_evicted(&mut self) {
+        if self.sessions.is_empty() {
+            return;
+        }
+        let Some(links) = self.links().await else {
+            return;
+        };
+        let evicted: Vec<String> = self
+            .sessions
+            .keys()
+            .filter(|c| {
+                links
+                    .get(&format!("{PREFIX}{c}"))
+                    .is_some_and(|l| l["evicted"] == true)
+            })
+            .cloned()
+            .collect();
+        for central in evicted {
+            tracing::info!("central: session {central} evicted by a local app");
+            self.end_local(&central);
+            self.end_central(&central, Some("local_app_started")).await;
+        }
     }
 
     /// Ends the running sessions if every one is a ghost.
@@ -690,5 +728,29 @@ mod tests {
         b.on_central(json!({"type": "endSession", "sessionId": "B", "reason": "client_stop"}))
             .await;
         assert!(b.sessions.is_empty());
+    }
+
+    /// A session a local app evicted ends, with the reason the JS SDK shows.
+    #[tokio::test]
+    async fn evicted_sessions_end() {
+        let (url, mut posted) = fake("").await;
+        let (daemon, _) =
+            fake(r#"{"central:A": {"live": true, "age_s": 30.0, "evicted": true}, "central:B": {"live": true, "age_s": 30.0, "evicted": false}}"#)
+                .await;
+        let (inject, mut injected) = mpsc::unbounded();
+        let mut b = bridge(url, daemon, inject);
+        b.sessions.insert("A".into(), Some("LA".into()));
+        b.sessions.insert("B".into(), Some("LB".into()));
+        b.end_evicted().await;
+        assert!(matches!(
+            injected.next().await,
+            Some((peer, Some(p::IncomingMessage::EndSession(e)))) if peer == "central:A" && e.session_id == "LA"
+        ));
+        let sent = posted.next().await.unwrap();
+        assert_eq!(
+            (sent["sessionId"].as_str(), sent["reason"].as_str()),
+            (Some("A"), Some("local_app_started"))
+        );
+        assert_eq!(b.sessions.keys().collect::<Vec<_>>(), ["B"]);
     }
 }
