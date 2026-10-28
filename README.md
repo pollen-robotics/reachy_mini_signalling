@@ -24,6 +24,7 @@ reachy-mini-signalling
 |---|---|
 | `SIGNALLING_ADDR` | `0.0.0.0:8443` |
 | `REACHY_CENTRAL_URL` | `https://pollen-robotics-reachy-mini-central.hf.space`; empty disables central |
+| `REACHY_DAEMON_URL` | `http://127.0.0.1:8000`, asked for each session's link (`/internal/sessions`) |
 | `HF_TOKEN` | else the daemon's credential store, else huggingface_hub's token file |
 | `RUST_LOG` | `info` |
 
@@ -47,7 +48,8 @@ run reachy-mini-daemon:cross cross cargo build --release --target aarch64-unknow
 Spike (2026-10-27), on a Wireless with the Rust daemon: a remote session
 through central and a LAN Python SDK session at once, both receiving video;
 a server restart mid-run, the daemon falls back to its camera socket and
-rebuilds WebRTC once the server answers. Not yet: the daemon's session gate
-(app lock, ghost takeover), token refresh, the producer health poll,
+rebuilds WebRTC once the server answers. Session gate (2026-10-28): one
+remote session, a ghost (its client silent on the peer link, as the daemon
+reports) superseded by a new one. Not yet: the app lock, token refresh, the producer health poll,
 eviction, `hardware_id` in the meta, protocol v1.1 (the robot's webrtcsink
 announces it; this 0.15 server ignores it), a systemd unit.

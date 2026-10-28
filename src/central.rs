@@ -10,6 +10,11 @@
 //! found by a virtual listener. The handler names its own sessions: one map
 //! links central's ids to them. Central going away leaves running sessions
 //! alone (their media is peer to peer); reconnection registers again.
+//!
+//! The session gate is the relay's: one remote session at a time, unless
+//! every running one is a ghost (settled, and its client silent on the peer
+//! link), which a new session supersedes. The link is the daemon's to judge
+//! (`GET /internal/sessions`); without an answer nothing is a ghost.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -30,6 +35,12 @@ const SSE_READ: Duration = Duration::from_secs(60);
 const SEND: Duration = Duration::from_secs(5);
 const TOKEN_CHECK: Duration = Duration::from_secs(30);
 const DEFAULT_HEARTBEAT: f64 = 5.0;
+/// central_signaling_relay.SESSION_SETTLE_S: younger, a session may still be
+/// negotiating, never a ghost.
+const SETTLE: f64 = 10.0;
+/// The daemon's API on the robot, for the links.
+const DEFAULT_DAEMON: &str = "http://127.0.0.1:8000";
+const DAEMON_ASK: Duration = Duration::from_secs(2);
 
 type Inject = UnboundedSender<(String, Option<p::IncomingMessage>)>;
 type Outbox = UnboundedReceiver<(String, p::OutgoingMessage)>;
@@ -39,8 +50,12 @@ pub fn is_virtual(peer: &str) -> bool {
     peer.starts_with(PREFIX)
 }
 
+/// Each consumer's peer link, as the daemon sees it: `{peer: {live, age_s}}`.
+type Links = serde_json::Map<String, Value>;
+
 struct Bridge {
     url: String,
+    daemon: String,
     http: reqwest::Client,
     inject: Inject,
     token: Option<String>,
@@ -57,6 +72,7 @@ struct Bridge {
 pub async fn run(url: String, inject: Inject, mut outbox: Outbox) {
     let mut b = Bridge {
         url: url.trim_end_matches('/').to_owned(),
+        daemon: std::env::var("REACHY_DAEMON_URL").unwrap_or_else(|_| DEFAULT_DAEMON.into()),
         http: reqwest::Client::new(),
         inject,
         token: None,
@@ -264,9 +280,67 @@ impl Bridge {
         .await;
     }
 
-    async fn end_central(&self, central: &str) {
-        self.post(json!({"type": "endSession", "sessionId": central}))
-            .await;
+    /// The reasons are the relay's, which the JS SDK tells apart.
+    async fn end_central(&self, central: &str, reason: Option<&str>) {
+        let mut msg = json!({"type": "endSession", "sessionId": central});
+        if let Some(reason) = reason {
+            msg["reason"] = json!(reason);
+        }
+        self.post(msg).await;
+    }
+
+    /// The daemon's view of each consumer's link, None when it can't tell.
+    async fn links(&self) -> Option<Links> {
+        let asked = self
+            .http
+            .get(format!("{}/internal/sessions", self.daemon))
+            .timeout(DAEMON_ASK)
+            .send()
+            .await
+            .and_then(|r| r.error_for_status());
+        match asked {
+            Ok(r) => r.json().await.ok(),
+            Err(e) => {
+                tracing::warn!("central: no link state from the daemon: {e}");
+                None
+            }
+        }
+    }
+
+    /// Our end of a session: the handler's, then the virtual peer.
+    fn end_local(&mut self, central: &str) {
+        let Some(local) = self.sessions.remove(central) else {
+            return;
+        };
+        let peer = format!("{PREFIX}{central}");
+        if let Some(local) = local {
+            self.send_local(
+                &peer,
+                p::IncomingMessage::EndSession(p::EndSessionMessage { session_id: local }),
+            );
+        }
+        self.drop_local(&peer);
+    }
+
+    /// Ends the running sessions if every one is a ghost.
+    async fn supersede_ghosts(&mut self) {
+        let Some(links) = self.links().await else {
+            return;
+        };
+        let ghost = |central: &String| {
+            links
+                .get(&format!("{PREFIX}{central}"))
+                .is_some_and(|l| l["live"] == false && l["age_s"].as_f64() >= Some(SETTLE))
+        };
+        if !self.sessions.keys().all(ghost) {
+            return;
+        }
+        let ghosts: Vec<String> = self.sessions.keys().cloned().collect();
+        for central in ghosts {
+            tracing::info!("central: session {central} is a ghost, superseded");
+            self.end_local(&central);
+            self.end_central(&central, Some("superseded")).await;
+        }
     }
 
     async fn on_central(&mut self, msg: Value) {
@@ -287,15 +361,18 @@ impl Bridge {
                 self.register().await;
             }
             "startSession" => {
-                // One session at a time, as the relay's safety net.
-                // shortcut: the daemon's session gate (app lock, ghosts) comes after the spike.
+                // shortcut: no app lock yet (apps are the sidecar's, phase 4); a
+                // local app will accept the session as control-only, as the relay.
                 let Some(producer) = self.producer.clone() else {
                     tracing::warn!("central: session {central} refused, no producer");
-                    return self.end_central(&central).await;
+                    return self.end_central(&central, None).await;
                 };
                 if !self.sessions.is_empty() {
+                    self.supersede_ghosts().await;
+                }
+                if !self.sessions.is_empty() {
                     tracing::warn!("central: session {central} refused, one already runs");
-                    return self.end_central(&central).await;
+                    return self.end_central(&central, Some("robot_busy_local")).await;
                 }
                 let peer = format!("{PREFIX}{central}");
                 tracing::info!("central: session {central} from {}", msg["peerId"]);
@@ -328,19 +405,27 @@ impl Bridge {
                 }
             }
             "endSession" => {
-                if let Some(local) = self.sessions.remove(&central) {
-                    tracing::info!("central: session {central} ended by the client");
-                    let peer = format!("{PREFIX}{central}");
-                    if let Some(local) = local {
-                        self.send_local(
-                            &peer,
-                            p::IncomingMessage::EndSession(p::EndSessionMessage {
-                                session_id: local,
-                            }),
-                        );
-                    }
-                    self.drop_local(&peer);
+                if !self.sessions.contains_key(&central) {
+                    return;
                 }
+                // Without a reason it's central's bookkeeping (the client's
+                // signalling timed out), not a hang-up: a live link keeps the
+                // session, superseded once it goes quiet.
+                if msg["reason"].as_str().is_none_or(str::is_empty)
+                    && let Some(links) = self.links().await
+                    && links
+                        .get(&format!("{PREFIX}{central}"))
+                        .is_some_and(|l| l["live"] == true)
+                {
+                    return tracing::info!(
+                        "central: dropped session {central}, its link is live: kept"
+                    );
+                }
+                tracing::info!(
+                    "central: session {central} ended by the client ({})",
+                    msg["reason"]
+                );
+                self.end_local(&central);
             }
             _ => (),
         }
@@ -371,14 +456,14 @@ impl Bridge {
             p::OutgoingMessage::EndSession(_) => {
                 tracing::info!("central: session {central} ended by the robot");
                 self.sessions.remove(&central);
-                self.end_central(&central).await;
+                self.end_central(&central, None).await;
                 self.drop_local(peer);
             }
             p::OutgoingMessage::Error { details } => {
                 tracing::warn!("central: session {central}: {details}");
                 if self.sessions.get(&central).is_some_and(Option::is_none) {
                     self.sessions.remove(&central);
-                    self.end_central(&central).await;
+                    self.end_central(&central, None).await;
                     self.drop_local(peer);
                 }
             }
@@ -425,38 +510,79 @@ mod tests {
     use futures::channel::mpsc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    /// An HTTP server answering `body` to every request (keep-alive), handing
+    /// over each request's body.
+    async fn fake(body: &'static str) -> (String, mpsc::UnboundedReceiver<Value>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, rx) = mpsc::unbounded();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    let (mut req, mut buf) = (Vec::new(), [0; 4096]);
+                    loop {
+                        let head = loop {
+                            if let Some(i) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break i + 4;
+                            }
+                            match s.read(&mut buf).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => req.extend_from_slice(&buf[..n]),
+                            }
+                        };
+                        let len = String::from_utf8_lossy(&req[..head])
+                            .to_lowercase()
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:")?.trim().parse().ok())
+                            .unwrap_or(0);
+                        while req.len() < head + len {
+                            match s.read(&mut buf).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => req.extend_from_slice(&buf[..n]),
+                            }
+                        }
+                        let rest = req.split_off(head + len);
+                        let _ = tx.unbounded_send(
+                            serde_json::from_slice(&req[head..]).unwrap_or(Value::Null),
+                        );
+                        req = rest;
+                        let reply = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                            body.len()
+                        );
+                        if s.write_all(reply.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (url, rx)
+    }
+
+    fn bridge(url: String, daemon: String, inject: Inject) -> Bridge {
+        Bridge {
+            url,
+            daemon,
+            http: reqwest::Client::new(),
+            inject,
+            token: Some("t".into()),
+            producer: Some("robot".into()),
+            sessions: HashMap::new(),
+            welcomed: false,
+            heartbeat: Duration::from_secs(5),
+        }
+    }
+
     /// Central's session ids in, the handler's out, and back; the robot is
     /// the producer named reachymini, whatever else registers.
     #[tokio::test]
     async fn session_ids_are_translated() {
-        // Central's /send: answers 200 and hands over the body.
-        let central = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", central.local_addr().unwrap());
-        let posted = tokio::spawn(async move {
-            let (mut s, _) = central.accept().await.unwrap();
-            let mut req = Vec::new();
-            let mut buf = [0; 4096];
-            while !String::from_utf8_lossy(&req).contains("\"answer\"") {
-                let n = s.read(&mut buf).await.unwrap();
-                req.extend_from_slice(&buf[..n]);
-            }
-            s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
-                .await
-                .unwrap();
-            let req = String::from_utf8(req).unwrap();
-            serde_json::from_str::<Value>(&req[req.find("\r\n\r\n").unwrap() + 4..]).unwrap()
-        });
+        let (url, mut posted) = fake("").await;
         let (inject, mut injected) = mpsc::unbounded();
-        let mut b = Bridge {
-            url,
-            http: reqwest::Client::new(),
-            inject,
-            token: Some("t".into()),
-            producer: None,
-            sessions: HashMap::new(),
-            welcomed: false,
-            heartbeat: Duration::from_secs(5),
-        };
+        let mut b = bridge(url, String::new(), inject);
+        b.producer = None;
         let peer = |id: &str, name: &str| p::Peer {
             id: id.into(),
             meta: Some(json!({ "name": name })),
@@ -510,10 +636,59 @@ mod tests {
             }),
         )
         .await;
-        let sent = posted.await.unwrap();
+        let sent = posted.next().await.unwrap();
         assert_eq!(
             (sent["type"].as_str(), sent["sessionId"].as_str()),
             (Some("peer"), Some("C"))
         );
+    }
+
+    /// A ghost (settled, silent link) gives way to a new session; a live
+    /// session refuses it as busy, and outlives central dropping it.
+    #[tokio::test]
+    async fn the_gate_supersedes_ghosts_only() {
+        let (url, mut posted) = fake("").await;
+        let (ghost, _) = fake(r#"{"central:A": {"live": false, "age_s": 30.0}}"#).await;
+        let (live, _) = fake(r#"{"central:B": {"live": true, "age_s": 30.0}}"#).await;
+        let (inject, mut injected) = mpsc::unbounded();
+        let mut b = bridge(url, ghost, inject);
+        b.sessions.insert("A".into(), Some("LA".into()));
+
+        b.on_central(json!({"type": "startSession", "sessionId": "B"}))
+            .await;
+        assert!(matches!(
+            injected.next().await,
+            Some((peer, Some(p::IncomingMessage::EndSession(e)))) if peer == "central:A" && e.session_id == "LA"
+        ));
+        assert!(matches!(injected.next().await, Some((peer, None)) if peer == "central:A"));
+        let sent = posted.next().await.unwrap();
+        assert_eq!(
+            (sent["sessionId"].as_str(), sent["reason"].as_str()),
+            (Some("A"), Some("superseded"))
+        );
+        assert!(matches!(
+            injected.next().await,
+            Some((peer, Some(p::IncomingMessage::NewPeer))) if peer == "central:B"
+        ));
+        injected.next().await;
+        b.sessions.insert("B".into(), Some("LB".into()));
+
+        b.daemon = live;
+        b.on_central(json!({"type": "startSession", "sessionId": "C"}))
+            .await;
+        let sent = posted.next().await.unwrap();
+        assert_eq!(
+            (sent["sessionId"].as_str(), sent["reason"].as_str()),
+            (Some("C"), Some("robot_busy_local"))
+        );
+        b.on_central(json!({"type": "endSession", "sessionId": "B"}))
+            .await;
+        assert!(
+            b.sessions.contains_key("B"),
+            "central's bookkeeping kept a live session"
+        );
+        b.on_central(json!({"type": "endSession", "sessionId": "B", "reason": "client_stop"}))
+            .await;
+        assert!(b.sessions.is_empty());
     }
 }
