@@ -186,13 +186,23 @@ fn token() -> Option<String> {
     s["access_token"].as_str().map(str::to_owned)
 }
 
-/// What central lists: utils/robot_name.py's name, else "reachymini".
+/// What central lists: utils/robot_name.py's name, else "reachymini". In
+/// platformdirs' config dir, else where it lived before reachy_mini#1568.
 fn robot_name() -> String {
     let home = std::env::var("HOME").unwrap_or_default();
-    std::fs::read(format!("{home}/.config/reachy_mini/robot_name.json"))
+    let config = std::env::var("XDG_CONFIG_HOME")
         .ok()
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-        .and_then(|v| v["name"].as_str().map(str::to_owned))
+        .filter(|d| !d.trim().is_empty())
+        .unwrap_or_else(|| format!("{home}/.config"));
+    [config, format!("{home}/.config")]
+        .iter()
+        .find_map(|dir| {
+            std::fs::read(format!("{dir}/reachy_mini/robot_name.json"))
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                .and_then(|v| v["name"].as_str().map(|n| n.trim().to_owned()))
+                .filter(|n| !n.is_empty())
+        })
         .unwrap_or_else(|| "reachymini".into())
 }
 
@@ -789,6 +799,32 @@ mod tests {
         assert_eq!(token(), None);
         write(json!({"version": 1, "signed_out": false, "access_token": "t1", "expires_at": 1}));
         assert_eq!(token(), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The name in XDG_CONFIG_HOME, else in ~/.config (a rename from before
+    /// reachy_mini#1568), else the default.
+    #[test]
+    fn the_robot_name_moved_to_the_config_dir() {
+        let dir = std::env::temp_dir().join(format!("rms-name-{}", std::process::id()));
+        let (home, xdg) = (dir.join("home"), dir.join("xdg"));
+        // Only this test reads these (the token test sets HF_TOKEN_PATH).
+        unsafe {
+            std::env::set_var("HOME", &home);
+            std::env::set_var("XDG_CONFIG_HOME", &xdg);
+        }
+        let write = |base: &std::path::Path, name: &str| {
+            std::fs::create_dir_all(base.join("reachy_mini")).unwrap();
+            let file = base.join("reachy_mini/robot_name.json");
+            std::fs::write(file, json!({"name": name}).to_string()).unwrap();
+        };
+        assert_eq!(robot_name(), "reachymini");
+        write(&home.join(".config"), " old ");
+        assert_eq!(robot_name(), "old");
+        write(&xdg, "new");
+        assert_eq!(robot_name(), "new");
+        write(&xdg, "  ");
+        assert_eq!(robot_name(), "old", "a blank name falls through");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
