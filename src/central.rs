@@ -31,6 +31,9 @@ const PRODUCER_NAME: &str = "reachymini";
 /// central_signaling_relay.py's: backoff, SSE keepalive, POST budget, token poll.
 const RECONNECT: Duration = Duration::from_secs(5);
 const MAX_RECONNECT: Duration = Duration::from_secs(60);
+/// While sessions outlive a central drop: their clients need the robot back
+/// on central to re-dial, and only robots in that state retry this often.
+const KEPT_SESSIONS_MAX_RECONNECT: Duration = Duration::from_secs(10);
 const SSE_READ: Duration = Duration::from_secs(60);
 const SEND: Duration = Duration::from_secs(5);
 const TOKEN_CHECK: Duration = Duration::from_secs(30);
@@ -113,10 +116,10 @@ pub async fn run(url: String, inject: Inject, mut outbox: Outbox) {
                     delay = RECONNECT;
                     RECONNECT
                 }
-                Ok(false) => next(&mut delay),
+                Ok(false) => next(&mut delay, !b.sessions.is_empty()),
                 Err(e) => {
                     tracing::warn!("central: {e:#}");
-                    next(&mut delay)
+                    next(&mut delay, !b.sessions.is_empty())
                 }
             },
         };
@@ -142,10 +145,17 @@ fn is_robot(meta: Option<&Value>) -> bool {
     meta.is_some_and(|m| m["name"] == PRODUCER_NAME)
 }
 
-/// The backoff, doubled up to its cap, with 0-10% jitter.
-fn next(delay: &mut Duration) -> Duration {
+/// The backoff, doubled up to its cap (lower while sessions are kept), with
+/// 0-10% jitter.
+fn next(delay: &mut Duration, kept: bool) -> Duration {
+    let cap = if kept {
+        KEPT_SESSIONS_MAX_RECONNECT
+    } else {
+        MAX_RECONNECT
+    };
+    *delay = (*delay).min(cap);
     let now = *delay;
-    *delay = (*delay * 2).min(MAX_RECONNECT);
+    *delay = (*delay * 2).min(cap);
     let jitter = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.subsec_nanos() % 100);
@@ -557,6 +567,25 @@ mod tests {
     use super::*;
     use futures::channel::mpsc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Kept sessions cap the backoff at 10 s, even after it grew to 60.
+    #[test]
+    fn kept_sessions_retry_sooner() {
+        let mut delay = RECONNECT;
+        let mut wait = |kept, secs: u64| {
+            let w = next(&mut delay, kept);
+            let base = Duration::from_secs(secs);
+            assert!(w >= base && w < base * 11 / 10, "{w:?} for {base:?}");
+        };
+        for secs in [5, 10, 20, 40, 60, 60] {
+            wait(false, secs);
+        }
+        wait(true, 10);
+        wait(true, 10);
+        // Sessions gone, it grows again from there.
+        wait(false, 10);
+        wait(false, 20);
+    }
 
     /// An HTTP server answering `body` to every request (keep-alive), handing
     /// over each request's body.
