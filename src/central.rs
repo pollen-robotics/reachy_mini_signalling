@@ -15,8 +15,13 @@
 //! every running one is a ghost (settled, and its client silent on the peer
 //! link), which a new session supersedes. The link is the daemon's to judge
 //! (`GET /internal/sessions`); without an answer nothing is a ghost.
+//!
+//! The daemon answering 503 (quitting) or not at all (gone) is
+//! the robot going away: central hears `robot_stopping` for each session
+//! while its link still runs, as the relay's stop does, so the client
+//! believes it instead of re-dialing when the link drops.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender};
@@ -61,6 +66,15 @@ pub fn is_virtual(peer: &str) -> bool {
 /// Each consumer's peer link, as the daemon sees it: `{peer: {live, age_s}}`.
 type Links = serde_json::Map<String, Value>;
 
+/// The daemon's answer to `/internal/sessions`.
+enum Daemon {
+    Links(Links),
+    /// 503 or no daemon listening: the robot is going away.
+    Stopping,
+    /// A timeout or a bad answer: nothing to conclude.
+    Unknown,
+}
+
 struct Bridge {
     url: String,
     daemon: String,
@@ -72,6 +86,9 @@ struct Bridge {
     /// Central's session id to the handler's, once it answered sessionStarted.
     /// The virtual peer is `PREFIX` + central's id.
     sessions: HashMap<String, Option<String>>,
+    /// Sessions central already heard end with `robot_stopping`; the
+    /// daemon's media stop ends them here.
+    told: HashSet<String>,
     /// Central welcomed us: registration and heartbeats may go.
     welcomed: bool,
     heartbeat: Duration,
@@ -86,6 +103,7 @@ pub async fn run(url: String, inject: Inject, mut outbox: Outbox) {
         token: None,
         producer: None,
         sessions: HashMap::new(),
+        told: HashSet::new(),
         welcomed: false,
         heartbeat: Duration::from_secs_f64(DEFAULT_HEARTBEAT),
     };
@@ -331,8 +349,8 @@ impl Bridge {
         self.post(msg).await;
     }
 
-    /// The daemon's view of each consumer's link, None when it can't tell.
-    async fn links(&self) -> Option<Links> {
+    /// The daemon's view of each consumer's link.
+    async fn links(&self) -> Daemon {
         let asked = self
             .http
             .get(format!("{}/internal/sessions", self.daemon))
@@ -341,16 +359,37 @@ impl Bridge {
             .await
             .and_then(|r| r.error_for_status());
         match asked {
-            Ok(r) => r.json().await.ok(),
+            Ok(r) => r.json().await.map_or(Daemon::Unknown, Daemon::Links),
+            Err(e) if e.is_connect() || e.status().is_some_and(|s| s == 503) => {
+                tracing::info!("central: the daemon is going away: {e}");
+                Daemon::Stopping
+            }
             Err(e) => {
                 tracing::warn!("central: no link state from the daemon: {e}");
-                None
+                Daemon::Unknown
             }
+        }
+    }
+
+    /// Tells central each session ends, link still up; the daemon's media
+    /// stop ends them here after.
+    async fn robot_stopping(&mut self) {
+        let fresh: Vec<String> = self
+            .sessions
+            .keys()
+            .filter(|c| !self.told.contains(*c))
+            .cloned()
+            .collect();
+        for central in fresh {
+            tracing::info!("central: session {central} ends, the robot is stopping");
+            self.end_central(&central, Some("robot_stopping")).await;
+            self.told.insert(central);
         }
     }
 
     /// Our end of a session: the handler's, then the virtual peer.
     fn end_local(&mut self, central: &str) {
+        self.told.remove(central);
         let Some(local) = self.sessions.remove(central) else {
             return;
         };
@@ -365,13 +404,16 @@ impl Bridge {
     }
 
     /// Ends the sessions a local app took the robot from (the daemon's
-    /// app lock), with the relay's reason.
+    /// app lock), with the relay's reason; all of them if the robot is
+    /// stopping.
     async fn end_evicted(&mut self) {
         if self.sessions.is_empty() {
             return;
         }
-        let Some(links) = self.links().await else {
-            return;
+        let links = match self.links().await {
+            Daemon::Links(links) => links,
+            Daemon::Stopping => return self.robot_stopping().await,
+            Daemon::Unknown => return,
         };
         let evicted: Vec<String> = self
             .sessions
@@ -392,7 +434,7 @@ impl Bridge {
 
     /// Ends the running sessions if every one is a ghost.
     async fn supersede_ghosts(&mut self) {
-        let Some(links) = self.links().await else {
+        let Daemon::Links(links) = self.links().await else {
             return;
         };
         let ghost = |central: &String| {
@@ -429,6 +471,10 @@ impl Bridge {
                 self.register().await;
             }
             "startSession" => {
+                if !self.told.is_empty() {
+                    tracing::info!("central: session {central} refused, the robot is stopping");
+                    return self.end_central(&central, Some("robot_stopping")).await;
+                }
                 // shortcut: no app lock yet (apps are the sidecar's, phase 4); a
                 // local app will accept the session as control-only, as the relay.
                 let Some(producer) = self.producer.clone() else {
@@ -473,14 +519,16 @@ impl Bridge {
                 }
             }
             "endSession" => {
-                if !self.sessions.contains_key(&central) {
+                // Central echoes our robot_stopping: the link stays up till the
+                // daemon's media stop, or the client sees it drop and re-dials.
+                if !self.sessions.contains_key(&central) || self.told.contains(&central) {
                     return;
                 }
                 // Without a reason it's central's bookkeeping (the client's
                 // signalling timed out), not a hang-up: a live link keeps the
                 // session, superseded once it goes quiet.
                 if msg["reason"].as_str().is_none_or(str::is_empty)
-                    && let Some(links) = self.links().await
+                    && let Daemon::Links(links) = self.links().await
                     && links
                         .get(&format!("{PREFIX}{central}"))
                         .is_some_and(|l| l["live"] == true)
@@ -522,9 +570,19 @@ impl Bridge {
                 }
             }
             p::OutgoingMessage::EndSession(_) => {
-                tracing::info!("central: session {central} ended by the robot");
                 self.sessions.remove(&central);
-                self.end_central(&central, None).await;
+                // Central already heard: the media stop we waited for.
+                if !self.told.remove(&central) {
+                    // A daemon gone without notice (killed): late, but the
+                    // JS SDK only believes it with a reason.
+                    let reason =
+                        matches!(self.links().await, Daemon::Stopping).then_some("robot_stopping");
+                    tracing::info!(
+                        "central: session {central} ended by the robot ({})",
+                        reason.unwrap_or("daemon up")
+                    );
+                    self.end_central(&central, reason).await;
+                }
                 self.drop_local(peer);
             }
             p::OutgoingMessage::Error { details } => {
@@ -600,6 +658,13 @@ mod tests {
     /// An HTTP server answering `body` to every request (keep-alive), handing
     /// over each request's body.
     async fn fake(body: &'static str) -> (String, mpsc::UnboundedReceiver<Value>) {
+        fake_status("200 OK", body).await
+    }
+
+    async fn fake_status(
+        status: &'static str,
+        body: &'static str,
+    ) -> (String, mpsc::UnboundedReceiver<Value>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let (tx, rx) = mpsc::unbounded();
@@ -635,7 +700,7 @@ mod tests {
                         );
                         req = rest;
                         let reply = format!(
-                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
                             body.len()
                         );
                         if s.write_all(reply.as_bytes()).await.is_err() {
@@ -657,6 +722,7 @@ mod tests {
             token: Some("t".into()),
             producer: Some("robot".into()),
             sessions: HashMap::new(),
+            told: HashSet::new(),
             welcomed: false,
             heartbeat: Duration::from_secs(5),
         }
@@ -850,5 +916,76 @@ mod tests {
             (Some("A"), Some("local_app_started"))
         );
         assert_eq!(b.sessions.keys().collect::<Vec<_>>(), ["B"]);
+    }
+
+    /// The robot ending a session: "robot_stopping" once the daemon no longer
+    /// reports links (gone), no reason while it does.
+    #[tokio::test]
+    async fn the_robot_going_away_says_so() {
+        let (url, mut posted) = fake("").await;
+        let (daemon, _) = fake("{}").await;
+        let (inject, _injected) = mpsc::unbounded();
+        let mut b = bridge(url.clone(), daemon, inject.clone());
+        let end = |s: &str| {
+            p::OutgoingMessage::EndSession(p::EndSessionMessage {
+                session_id: s.into(),
+            })
+        };
+        b.sessions.insert("A".into(), Some("LA".into()));
+        b.on_local("central:A", end("LA")).await;
+        let sent = posted.next().await.unwrap();
+        assert_eq!(
+            (sent["sessionId"].as_str(), sent.get("reason")),
+            (Some("A"), None)
+        );
+
+        // Nothing listens on the daemon's port any more.
+        let gone = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let daemon = format!("http://{}", gone.local_addr().unwrap());
+        drop(gone);
+        let mut b = bridge(url, daemon, inject);
+        b.sessions.insert("B".into(), Some("LB".into()));
+        b.on_local("central:B", end("LB")).await;
+        let sent = posted.next().await.unwrap();
+        assert_eq!(
+            (sent["sessionId"].as_str(), sent["reason"].as_str()),
+            (Some("B"), Some("robot_stopping"))
+        );
+        assert!(b.sessions.is_empty());
+    }
+
+    /// A quitting daemon (503): central hears robot_stopping on the next
+    /// check, once, with the session left running; its end then posts nothing.
+    #[tokio::test]
+    async fn a_quitting_daemon_ends_sessions_first() {
+        let (url, mut posted) = fake("").await;
+        let (daemon, _) = fake_status("503 Service Unavailable", "{}").await;
+        let (inject, _injected) = mpsc::unbounded();
+        let mut b = bridge(url, daemon, inject);
+        b.sessions.insert("A".into(), Some("LA".into()));
+        b.end_evicted().await;
+        b.end_evicted().await;
+        let sent = posted.next().await.unwrap();
+        assert_eq!(
+            (sent["sessionId"].as_str(), sent["reason"].as_str()),
+            (Some("A"), Some("robot_stopping"))
+        );
+        assert!(
+            b.sessions.contains_key("A"),
+            "the link runs on until the media stops"
+        );
+        // Central's echo of it doesn't end it early either.
+        b.on_central(json!({"type": "endSession", "sessionId": "A", "reason": "robot_stopping"}))
+            .await;
+        assert!(b.sessions.contains_key("A"), "the echo left it running");
+
+        let end = p::OutgoingMessage::EndSession(p::EndSessionMessage {
+            session_id: "LA".into(),
+        });
+        b.on_local("central:A", end).await;
+        assert!(b.sessions.is_empty() && b.told.is_empty());
+        // Nothing more went to central: a marker post comes next.
+        b.end_central("marker", None).await;
+        assert_eq!(posted.next().await.unwrap()["sessionId"], "marker");
     }
 }
