@@ -6,7 +6,7 @@ gst-plugins-rs' stock server (`gst-plugin-webrtc-signalling`) for LAN peers on
 central's remote clients (the JS SDK, the mobile app) become virtual peers of
 the same handler, so the daemon's webrtcsink sees them as ordinary consumers.
 It replaces the Python daemon's `central_signaling_relay.py` for the Rust
-daemon (`reachy_mini_daemon`, ARCHITECTURE.md, phase 4).
+daemon (`pollen-robotics/reachy_mini_daemon_rs`, ARCHITECTURE.md, phase 4).
 
 ```
 LAN peers (Python SDK, apps) ──ws :8443──┐
@@ -33,7 +33,7 @@ while a local producer (the daemon's webrtcsink) is registered here.
 
 ## Build
 
-In the daemon's Docker images (`reachy_mini_daemon`'s README):
+In the daemon's Docker images (`reachy_mini_daemon_rs`'s README):
 
 ```sh
 run() { docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD:$PWD" \

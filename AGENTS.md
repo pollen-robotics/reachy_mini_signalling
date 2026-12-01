@@ -3,7 +3,7 @@
 The Reachy Mini's WebRTC signalling server (README.md): gst-plugins-rs' stock
 server for LAN peers, with HF central bridged in (`src/central.rs`).
 
-- The design lives in `reachy_mini_daemon`'s `ARCHITECTURE.md` (phase 4,
+- The design lives in `reachy_mini_daemon_rs`'s `ARCHITECTURE.md` (phase 4,
   "Remote"); a change to the protocol or the daemon contract updates it.
 - Central's protocol is the Python daemon's `central_signaling_relay.py`
   (reachy_mini): read it before changing the bridge. The wire is webrtcsink's
